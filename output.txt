@@ -1,0 +1,6 @@
+Total spending per category
+
+sum by category:
+  books: 58.49
+  food: 48.60
+  travel: 465.00

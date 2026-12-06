@@ -1,0 +1,10 @@
+food,12.50
+travel,120.00
+books,18.99
+food,8.25
+travel,45.00
+books,7.50
+food,22.10
+travel,300.00
+food,5.75
+books,32.00
