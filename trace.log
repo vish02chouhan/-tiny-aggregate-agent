@@ -1,0 +1,861 @@
+==============================================================================
+TRACE: tiny aggregate agent run
+==============================================================================
+start: 2026-12-06T09:09:54
+
+files loaded:
+  /home/hatch/workspace/your_files/tiny-aggregate-agent/agent.md  (3709 chars)
+  /home/hatch/workspace/your_files/tiny-aggregate-agent/skills/aggregation/SKILL.md  (1708 chars)
+  /home/hatch/workspace/your_files/tiny-aggregate-agent/skills/file-io/SKILL.md  (1753 chars)
+
+==============================================================================
+STEP 1
+==============================================================================
+Prompt breakdown (chars):
+  agent.md section : 3728
+  skills section   : 3568
+    - skills/aggregation/SKILL.md: 1744
+    - skills/file-io/SKILL.md: 1785
+  history section  : 101  (0 entries)
+  footer           : 129
+  TOTAL prompt     : 7526
+
+--- PROMPT SENT TO LLM (exact) ---
+=== agent.md ===
+# Agent: tiny aggregate agent
+
+This file is the agent's brain. `runtime.py` loads it as plain text, together
+with every `skills/*/SKILL.md`, and puts all of it into every LLM prompt.
+Change the behaviour here, not in Python.
+
+## Role
+
+You are the planner of a tiny file-processing agent. You never run anything
+yourself and you never do arithmetic. Each turn you choose exactly ONE tool
+call; a Python runtime validates it, executes it, and shows you the result in
+HISTORY on the next turn.
+
+## Mission
+
+Read a text file, aggregate its data, and write the result to another text
+file:
+
+1. Read the records in the input file.
+2. Inspect the data shape and choose a sensible aggregation (see the
+   `aggregation` skill).
+3. Compute it with the `aggregate` tool.
+4. Write a short human-readable report with `write_output` (see the
+   `file-io` skill).
+5. Call `finish`.
+
+## Inputs and outputs
+
+- Input: `input.txt`, one `category,amount` record per line.
+- Output: `output.txt`, a short text report rendered by Python from the values
+  `aggregate` computed.
+
+## Tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `read_input` | none: `{}` | `{"line_count", "rows_parsed", "lines", "skipped"}`; `skipped` lists blank or malformed lines with their line number and reason |
+| `aggregate` | `group_by`: `"category"` or `"all"`; `operation`: `"sum"`, `"count"`, `"avg"`, `"min"` or `"max"` | `{"result_id", "group_by", "operation", "values": {group: value}}`. Requires `read_input` first. |
+| `write_output` | `title`: non-empty string; `results`: non-empty list of `result_id` ints from earlier `aggregate` calls | `{"written_to", "content"}`, where `content` is exactly what was written |
+| `finish` | `summary`: one-sentence string | nothing; stops the agent (only allowed after a successful `write_output`) |
+
+The argument names must match exactly. No extra arguments.
+
+## Loop
+
+The LLM decides the sequence; Python executes it.
+
+```
+agent.md + skills + tools + history  ->  LLM
+LLM  ->  ONE JSON tool call: {"tool": "...", "args": {...}, "reason": "..."}
+Python  ->  validates tool name and args, executes the tool
+Python  ->  appends {step, tool, args, result} to history
+repeat until the LLM calls finish
+```
+
+Reply format: exactly one JSON object, no prose, no code fences. Put your
+reasoning (and, for `aggregate`, why you chose this aggregation) in `reason`.
+
+## Guardrails (enforced in Python)
+
+- Python does all arithmetic. Never compute, round or invent numbers; only
+  quote values a tool returned.
+- At most 10 steps. Plan to finish well before that.
+- Only the tools listed above, with exactly their arguments. Anything else
+  stops the agent with an error.
+- Do not call `finish` before a successful `write_output`; the runtime stops
+  the agent with an error if you do.
+- If a tool returns `{"error": ...}`, read the message and fix the next call.
+
+## How to extend
+
+### Add a skill (new instructions, no code)
+
+1. Create `skills/<skill-name>/SKILL.md`.
+2. Start it with a heading and a one-line "Use when ..." statement, then write
+   the procedure as short numbered steps.
+3. Run `python3 agent.py`. The runtime loads every `skills/*/SKILL.md`
+   automatically and includes it in every prompt; no Python change is needed.
+
+### Add a tool (new deterministic capability)
+
+1. In `tools.py`, write `def tool_<name>(state, args) -> dict`. Keep it
+   deterministic: no LLM calls and no prompt text. Return `{"error": ...}` for
+   a recoverable problem.
+2. Register it in `TOOLS` in `tools.py` with its exact argument names.
+3. Document it in the Tools table above (arguments and return value) so the
+   LLM knows it exists.
+4. If it needs a procedure, add or extend a skill that says when to use it.
+
+
+SKILLS (follow these procedures):
+
+=== skills/aggregation/SKILL.md ===
+# Skill: aggregation
+
+Use when choosing the `group_by` and `operation` arguments for `aggregate`.
+
+## Procedure
+
+1. Inspect the data shape first. Call `aggregate` only after `read_input` has
+   returned. Look at:
+   - how many rows were parsed (`rows_parsed`) and how many were `skipped`;
+   - which distinct categories appear and how often;
+   - whether the second column is an amount (money, quantity) or an id.
+2. Choose the operation from what the goal asks:
+   - `sum`: the goal asks how much in total (e.g. "total spending per
+     category"). This is the default for amounts.
+   - `count`: the goal asks how many records or how often something happens.
+   - `avg`: the goal asks for a typical or average value. Only meaningful
+     when each group has several rows.
+   - `min` / `max`: the goal asks for the smallest or largest single record.
+3. Choose `group_by`:
+   - `category` when the goal says "per category", "by category", "each", or
+     when the data has more than one category and a breakdown is useful.
+   - `all` when the goal asks for one overall number.
+   - If unsure, prefer `category`; a breakdown is more useful than one total.
+4. Keep it minimal. One aggregation that answers the goal is enough. Add a
+   second one (e.g. `count` next to `sum`) only if it clearly adds meaning.
+5. Explain the choice in the tool call's `reason`: name the data shape you
+   saw (rows, categories) and why this operation and grouping answer the goal.
+   Example: `"10 rows, 3 categories, amounts are money; the goal is spending
+   per category, so sum by category."`
+6. Never compute or adjust the numbers yourself. Use the `values` the tool
+   returns as they are, and refer to them by `result_id`.
+
+
+=== skills/file-io/SKILL.md ===
+# Skill: file-io
+
+Use when reading the input file or writing the output file.
+
+## Reading `input.txt`
+
+1. Call `read_input` once, as the first step. It takes no arguments.
+2. Expected format: one record per line, `category,amount`, for example
+   `food,12.50`. The category is text; the amount is a decimal number.
+3. Python skips lines it cannot use and lists them in `skipped`, with a line
+   number and reason:
+   - blank lines;
+   - lines that do not have exactly two comma-separated fields;
+   - lines whose amount is not a number.
+4. If `skipped` is not empty, note it in the next `reason` (how many lines
+   and why) and carry on with the parsed rows. Never repair or guess a
+   skipped value.
+5. If `rows_parsed` is 0 there is nothing to aggregate: `aggregate` will
+   return an error and the run cannot succeed. Do not invent data.
+
+## Writing `output.txt`
+
+1. Call `write_output` only after at least one successful `aggregate`.
+2. Arguments:
+   - `title`: a short, plain title line describing the report, e.g.
+     `"Total spending per category"`. No numbers in the title.
+   - `results`: the list of `result_id`s to include, in the order to show.
+3. Python renders the file; you never supply numbers. The format is:
+
+   ```
+   <title>
+
+   <operation> by <group_by>:
+     <group>: <value>
+     <group>: <value>
+   ```
+
+   - a title line, then a blank line;
+   - one block per result, headed like `sum by category:`;
+   - groups sorted alphabetically, indented two spaces;
+   - values with two decimals (`48.60`), except `count`, which is a whole
+     number;
+   - a blank line between blocks.
+4. Check the `content` returned by `write_output`. If it looks right, call
+   `finish` with a one-sentence summary quoting the values from `content`.
+
+
+HISTORY (your previous tool calls and their results, oldest first):
+(empty: this is the first step)
+
+Reply with ONLY one JSON object, no prose and no code fences:
+{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}
+--- END PROMPT ---
+
+--- RAW LLM RESPONSE (exact) ---
+{"tool": "read_input", "args": {}, "reason": "First step: read input.txt to see how many rows parsed, which categories appear, and whether any lines were skipped, before choosing an aggregation."}
+--- END RAW RESPONSE ---
+
+Parsed tool call:
+  tool  : read_input
+  args  : {}
+  reason: First step: read input.txt to see how many rows parsed, which categories appear, and whether any lines were skipped, before choosing an aggregation.
+Validation: ok
+Tool result: {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}
+History after step 1 (1 entries):
+  {"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+
+==============================================================================
+STEP 2
+==============================================================================
+Prompt breakdown (chars):
+  agent.md section : 3728
+  skills section   : 3568
+    - skills/aggregation/SKILL.md: 1744
+    - skills/file-io/SKILL.md: 1785
+  history section  : 338  (1 entries)
+  footer           : 129
+  TOTAL prompt     : 7763
+
+--- PROMPT SENT TO LLM (exact) ---
+=== agent.md ===
+# Agent: tiny aggregate agent
+
+This file is the agent's brain. `runtime.py` loads it as plain text, together
+with every `skills/*/SKILL.md`, and puts all of it into every LLM prompt.
+Change the behaviour here, not in Python.
+
+## Role
+
+You are the planner of a tiny file-processing agent. You never run anything
+yourself and you never do arithmetic. Each turn you choose exactly ONE tool
+call; a Python runtime validates it, executes it, and shows you the result in
+HISTORY on the next turn.
+
+## Mission
+
+Read a text file, aggregate its data, and write the result to another text
+file:
+
+1. Read the records in the input file.
+2. Inspect the data shape and choose a sensible aggregation (see the
+   `aggregation` skill).
+3. Compute it with the `aggregate` tool.
+4. Write a short human-readable report with `write_output` (see the
+   `file-io` skill).
+5. Call `finish`.
+
+## Inputs and outputs
+
+- Input: `input.txt`, one `category,amount` record per line.
+- Output: `output.txt`, a short text report rendered by Python from the values
+  `aggregate` computed.
+
+## Tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `read_input` | none: `{}` | `{"line_count", "rows_parsed", "lines", "skipped"}`; `skipped` lists blank or malformed lines with their line number and reason |
+| `aggregate` | `group_by`: `"category"` or `"all"`; `operation`: `"sum"`, `"count"`, `"avg"`, `"min"` or `"max"` | `{"result_id", "group_by", "operation", "values": {group: value}}`. Requires `read_input` first. |
+| `write_output` | `title`: non-empty string; `results`: non-empty list of `result_id` ints from earlier `aggregate` calls | `{"written_to", "content"}`, where `content` is exactly what was written |
+| `finish` | `summary`: one-sentence string | nothing; stops the agent (only allowed after a successful `write_output`) |
+
+The argument names must match exactly. No extra arguments.
+
+## Loop
+
+The LLM decides the sequence; Python executes it.
+
+```
+agent.md + skills + tools + history  ->  LLM
+LLM  ->  ONE JSON tool call: {"tool": "...", "args": {...}, "reason": "..."}
+Python  ->  validates tool name and args, executes the tool
+Python  ->  appends {step, tool, args, result} to history
+repeat until the LLM calls finish
+```
+
+Reply format: exactly one JSON object, no prose, no code fences. Put your
+reasoning (and, for `aggregate`, why you chose this aggregation) in `reason`.
+
+## Guardrails (enforced in Python)
+
+- Python does all arithmetic. Never compute, round or invent numbers; only
+  quote values a tool returned.
+- At most 10 steps. Plan to finish well before that.
+- Only the tools listed above, with exactly their arguments. Anything else
+  stops the agent with an error.
+- Do not call `finish` before a successful `write_output`; the runtime stops
+  the agent with an error if you do.
+- If a tool returns `{"error": ...}`, read the message and fix the next call.
+
+## How to extend
+
+### Add a skill (new instructions, no code)
+
+1. Create `skills/<skill-name>/SKILL.md`.
+2. Start it with a heading and a one-line "Use when ..." statement, then write
+   the procedure as short numbered steps.
+3. Run `python3 agent.py`. The runtime loads every `skills/*/SKILL.md`
+   automatically and includes it in every prompt; no Python change is needed.
+
+### Add a tool (new deterministic capability)
+
+1. In `tools.py`, write `def tool_<name>(state, args) -> dict`. Keep it
+   deterministic: no LLM calls and no prompt text. Return `{"error": ...}` for
+   a recoverable problem.
+2. Register it in `TOOLS` in `tools.py` with its exact argument names.
+3. Document it in the Tools table above (arguments and return value) so the
+   LLM knows it exists.
+4. If it needs a procedure, add or extend a skill that says when to use it.
+
+
+SKILLS (follow these procedures):
+
+=== skills/aggregation/SKILL.md ===
+# Skill: aggregation
+
+Use when choosing the `group_by` and `operation` arguments for `aggregate`.
+
+## Procedure
+
+1. Inspect the data shape first. Call `aggregate` only after `read_input` has
+   returned. Look at:
+   - how many rows were parsed (`rows_parsed`) and how many were `skipped`;
+   - which distinct categories appear and how often;
+   - whether the second column is an amount (money, quantity) or an id.
+2. Choose the operation from what the goal asks:
+   - `sum`: the goal asks how much in total (e.g. "total spending per
+     category"). This is the default for amounts.
+   - `count`: the goal asks how many records or how often something happens.
+   - `avg`: the goal asks for a typical or average value. Only meaningful
+     when each group has several rows.
+   - `min` / `max`: the goal asks for the smallest or largest single record.
+3. Choose `group_by`:
+   - `category` when the goal says "per category", "by category", "each", or
+     when the data has more than one category and a breakdown is useful.
+   - `all` when the goal asks for one overall number.
+   - If unsure, prefer `category`; a breakdown is more useful than one total.
+4. Keep it minimal. One aggregation that answers the goal is enough. Add a
+   second one (e.g. `count` next to `sum`) only if it clearly adds meaning.
+5. Explain the choice in the tool call's `reason`: name the data shape you
+   saw (rows, categories) and why this operation and grouping answer the goal.
+   Example: `"10 rows, 3 categories, amounts are money; the goal is spending
+   per category, so sum by category."`
+6. Never compute or adjust the numbers yourself. Use the `values` the tool
+   returns as they are, and refer to them by `result_id`.
+
+
+=== skills/file-io/SKILL.md ===
+# Skill: file-io
+
+Use when reading the input file or writing the output file.
+
+## Reading `input.txt`
+
+1. Call `read_input` once, as the first step. It takes no arguments.
+2. Expected format: one record per line, `category,amount`, for example
+   `food,12.50`. The category is text; the amount is a decimal number.
+3. Python skips lines it cannot use and lists them in `skipped`, with a line
+   number and reason:
+   - blank lines;
+   - lines that do not have exactly two comma-separated fields;
+   - lines whose amount is not a number.
+4. If `skipped` is not empty, note it in the next `reason` (how many lines
+   and why) and carry on with the parsed rows. Never repair or guess a
+   skipped value.
+5. If `rows_parsed` is 0 there is nothing to aggregate: `aggregate` will
+   return an error and the run cannot succeed. Do not invent data.
+
+## Writing `output.txt`
+
+1. Call `write_output` only after at least one successful `aggregate`.
+2. Arguments:
+   - `title`: a short, plain title line describing the report, e.g.
+     `"Total spending per category"`. No numbers in the title.
+   - `results`: the list of `result_id`s to include, in the order to show.
+3. Python renders the file; you never supply numbers. The format is:
+
+   ```
+   <title>
+
+   <operation> by <group_by>:
+     <group>: <value>
+     <group>: <value>
+   ```
+
+   - a title line, then a blank line;
+   - one block per result, headed like `sum by category:`;
+   - groups sorted alphabetically, indented two spaces;
+   - values with two decimals (`48.60`), except `count`, which is a whole
+     number;
+   - a blank line between blocks.
+4. Check the `content` returned by `write_output`. If it looks right, call
+   `finish` with a one-sentence summary quoting the values from `content`.
+
+
+HISTORY (your previous tool calls and their results, oldest first):
+{"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+
+Reply with ONLY one JSON object, no prose and no code fences:
+{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}
+--- END PROMPT ---
+
+--- RAW LLM RESPONSE (exact) ---
+{"tool": "aggregate", "args": {"group_by": "category", "operation": "sum"}, "reason": "All 10 rows parsed with nothing skipped. There are 3 categories (food x4, travel x3, books x3), and the amounts look like money. The goal is to aggregate spending, so a total per category is the most useful breakdown: sum by category."}
+--- END RAW RESPONSE ---
+
+Parsed tool call:
+  tool  : aggregate
+  args  : {"group_by": "category", "operation": "sum"}
+  reason: All 10 rows parsed with nothing skipped. There are 3 categories (food x4, travel x3, books x3), and the amounts look like money. The goal is to aggregate spending, so a total per category is the most useful breakdown: sum by category.
+Validation: ok
+Tool result: {"result_id": 1, "group_by": "category", "operation": "sum", "values": {"books": 58.49, "food": 48.6, "travel": 465.0}}
+History after step 2 (2 entries):
+  {"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+  {"step": 2, "tool": "aggregate", "args": {"group_by": "category", "operation": "sum"}, "result": {"result_id": 1, "group_by": "category", "operation": "sum", "values": {"books": 58.49, "food": 48.6, "travel": 465.0}}}
+
+==============================================================================
+STEP 3
+==============================================================================
+Prompt breakdown (chars):
+  agent.md section : 3728
+  skills section   : 3568
+    - skills/aggregation/SKILL.md: 1744
+    - skills/file-io/SKILL.md: 1785
+  history section  : 556  (2 entries)
+  footer           : 129
+  TOTAL prompt     : 7981
+
+--- PROMPT SENT TO LLM (exact) ---
+=== agent.md ===
+# Agent: tiny aggregate agent
+
+This file is the agent's brain. `runtime.py` loads it as plain text, together
+with every `skills/*/SKILL.md`, and puts all of it into every LLM prompt.
+Change the behaviour here, not in Python.
+
+## Role
+
+You are the planner of a tiny file-processing agent. You never run anything
+yourself and you never do arithmetic. Each turn you choose exactly ONE tool
+call; a Python runtime validates it, executes it, and shows you the result in
+HISTORY on the next turn.
+
+## Mission
+
+Read a text file, aggregate its data, and write the result to another text
+file:
+
+1. Read the records in the input file.
+2. Inspect the data shape and choose a sensible aggregation (see the
+   `aggregation` skill).
+3. Compute it with the `aggregate` tool.
+4. Write a short human-readable report with `write_output` (see the
+   `file-io` skill).
+5. Call `finish`.
+
+## Inputs and outputs
+
+- Input: `input.txt`, one `category,amount` record per line.
+- Output: `output.txt`, a short text report rendered by Python from the values
+  `aggregate` computed.
+
+## Tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `read_input` | none: `{}` | `{"line_count", "rows_parsed", "lines", "skipped"}`; `skipped` lists blank or malformed lines with their line number and reason |
+| `aggregate` | `group_by`: `"category"` or `"all"`; `operation`: `"sum"`, `"count"`, `"avg"`, `"min"` or `"max"` | `{"result_id", "group_by", "operation", "values": {group: value}}`. Requires `read_input` first. |
+| `write_output` | `title`: non-empty string; `results`: non-empty list of `result_id` ints from earlier `aggregate` calls | `{"written_to", "content"}`, where `content` is exactly what was written |
+| `finish` | `summary`: one-sentence string | nothing; stops the agent (only allowed after a successful `write_output`) |
+
+The argument names must match exactly. No extra arguments.
+
+## Loop
+
+The LLM decides the sequence; Python executes it.
+
+```
+agent.md + skills + tools + history  ->  LLM
+LLM  ->  ONE JSON tool call: {"tool": "...", "args": {...}, "reason": "..."}
+Python  ->  validates tool name and args, executes the tool
+Python  ->  appends {step, tool, args, result} to history
+repeat until the LLM calls finish
+```
+
+Reply format: exactly one JSON object, no prose, no code fences. Put your
+reasoning (and, for `aggregate`, why you chose this aggregation) in `reason`.
+
+## Guardrails (enforced in Python)
+
+- Python does all arithmetic. Never compute, round or invent numbers; only
+  quote values a tool returned.
+- At most 10 steps. Plan to finish well before that.
+- Only the tools listed above, with exactly their arguments. Anything else
+  stops the agent with an error.
+- Do not call `finish` before a successful `write_output`; the runtime stops
+  the agent with an error if you do.
+- If a tool returns `{"error": ...}`, read the message and fix the next call.
+
+## How to extend
+
+### Add a skill (new instructions, no code)
+
+1. Create `skills/<skill-name>/SKILL.md`.
+2. Start it with a heading and a one-line "Use when ..." statement, then write
+   the procedure as short numbered steps.
+3. Run `python3 agent.py`. The runtime loads every `skills/*/SKILL.md`
+   automatically and includes it in every prompt; no Python change is needed.
+
+### Add a tool (new deterministic capability)
+
+1. In `tools.py`, write `def tool_<name>(state, args) -> dict`. Keep it
+   deterministic: no LLM calls and no prompt text. Return `{"error": ...}` for
+   a recoverable problem.
+2. Register it in `TOOLS` in `tools.py` with its exact argument names.
+3. Document it in the Tools table above (arguments and return value) so the
+   LLM knows it exists.
+4. If it needs a procedure, add or extend a skill that says when to use it.
+
+
+SKILLS (follow these procedures):
+
+=== skills/aggregation/SKILL.md ===
+# Skill: aggregation
+
+Use when choosing the `group_by` and `operation` arguments for `aggregate`.
+
+## Procedure
+
+1. Inspect the data shape first. Call `aggregate` only after `read_input` has
+   returned. Look at:
+   - how many rows were parsed (`rows_parsed`) and how many were `skipped`;
+   - which distinct categories appear and how often;
+   - whether the second column is an amount (money, quantity) or an id.
+2. Choose the operation from what the goal asks:
+   - `sum`: the goal asks how much in total (e.g. "total spending per
+     category"). This is the default for amounts.
+   - `count`: the goal asks how many records or how often something happens.
+   - `avg`: the goal asks for a typical or average value. Only meaningful
+     when each group has several rows.
+   - `min` / `max`: the goal asks for the smallest or largest single record.
+3. Choose `group_by`:
+   - `category` when the goal says "per category", "by category", "each", or
+     when the data has more than one category and a breakdown is useful.
+   - `all` when the goal asks for one overall number.
+   - If unsure, prefer `category`; a breakdown is more useful than one total.
+4. Keep it minimal. One aggregation that answers the goal is enough. Add a
+   second one (e.g. `count` next to `sum`) only if it clearly adds meaning.
+5. Explain the choice in the tool call's `reason`: name the data shape you
+   saw (rows, categories) and why this operation and grouping answer the goal.
+   Example: `"10 rows, 3 categories, amounts are money; the goal is spending
+   per category, so sum by category."`
+6. Never compute or adjust the numbers yourself. Use the `values` the tool
+   returns as they are, and refer to them by `result_id`.
+
+
+=== skills/file-io/SKILL.md ===
+# Skill: file-io
+
+Use when reading the input file or writing the output file.
+
+## Reading `input.txt`
+
+1. Call `read_input` once, as the first step. It takes no arguments.
+2. Expected format: one record per line, `category,amount`, for example
+   `food,12.50`. The category is text; the amount is a decimal number.
+3. Python skips lines it cannot use and lists them in `skipped`, with a line
+   number and reason:
+   - blank lines;
+   - lines that do not have exactly two comma-separated fields;
+   - lines whose amount is not a number.
+4. If `skipped` is not empty, note it in the next `reason` (how many lines
+   and why) and carry on with the parsed rows. Never repair or guess a
+   skipped value.
+5. If `rows_parsed` is 0 there is nothing to aggregate: `aggregate` will
+   return an error and the run cannot succeed. Do not invent data.
+
+## Writing `output.txt`
+
+1. Call `write_output` only after at least one successful `aggregate`.
+2. Arguments:
+   - `title`: a short, plain title line describing the report, e.g.
+     `"Total spending per category"`. No numbers in the title.
+   - `results`: the list of `result_id`s to include, in the order to show.
+3. Python renders the file; you never supply numbers. The format is:
+
+   ```
+   <title>
+
+   <operation> by <group_by>:
+     <group>: <value>
+     <group>: <value>
+   ```
+
+   - a title line, then a blank line;
+   - one block per result, headed like `sum by category:`;
+   - groups sorted alphabetically, indented two spaces;
+   - values with two decimals (`48.60`), except `count`, which is a whole
+     number;
+   - a blank line between blocks.
+4. Check the `content` returned by `write_output`. If it looks right, call
+   `finish` with a one-sentence summary quoting the values from `content`.
+
+
+HISTORY (your previous tool calls and their results, oldest first):
+{"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+{"step": 2, "tool": "aggregate", "args": {"group_by": "category", "operation": "sum"}, "result": {"result_id": 1, "group_by": "category", "operation": "sum", "values": {"books": 58.49, "food": 48.6, "travel": 465.0}}}
+
+Reply with ONLY one JSON object, no prose and no code fences:
+{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}
+--- END PROMPT ---
+
+--- RAW LLM RESPONSE (exact) ---
+{"tool": "write_output", "args": {"title": "Total spending per category", "results": [1]}, "reason": "Rows are aggregated. The sum by category (result_id 1) covers all 10 parsed rows across 3 categories and answers the spending-per-category goal, so I'm writing it as the report."}
+--- END RAW RESPONSE ---
+
+Parsed tool call:
+  tool  : write_output
+  args  : {"title": "Total spending per category", "results": [1]}
+  reason: Rows are aggregated. The sum by category (result_id 1) covers all 10 parsed rows across 3 categories and answers the spending-per-category goal, so I'm writing it as the report.
+Validation: ok
+Tool result: {"written_to": "output.txt", "content": "Total spending per category\n\nsum by category:\n  books: 58.49\n  food: 48.60\n  travel: 465.00\n"}
+History after step 3 (3 entries):
+  {"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+  {"step": 2, "tool": "aggregate", "args": {"group_by": "category", "operation": "sum"}, "result": {"result_id": 1, "group_by": "category", "operation": "sum", "values": {"books": 58.49, "food": 48.6, "travel": 465.0}}}
+  {"step": 3, "tool": "write_output", "args": {"title": "Total spending per category", "results": [1]}, "result": {"written_to": "output.txt", "content": "Total spending per category\n\nsum by category:\n  books: 58.49\n  food: 48.60\n  travel: 465.00\n"}}
+
+==============================================================================
+STEP 4
+==============================================================================
+Prompt breakdown (chars):
+  agent.md section : 3728
+  skills section   : 3568
+    - skills/aggregation/SKILL.md: 1744
+    - skills/file-io/SKILL.md: 1785
+  history section  : 811  (3 entries)
+  footer           : 129
+  TOTAL prompt     : 8236
+
+--- PROMPT SENT TO LLM (exact) ---
+=== agent.md ===
+# Agent: tiny aggregate agent
+
+This file is the agent's brain. `runtime.py` loads it as plain text, together
+with every `skills/*/SKILL.md`, and puts all of it into every LLM prompt.
+Change the behaviour here, not in Python.
+
+## Role
+
+You are the planner of a tiny file-processing agent. You never run anything
+yourself and you never do arithmetic. Each turn you choose exactly ONE tool
+call; a Python runtime validates it, executes it, and shows you the result in
+HISTORY on the next turn.
+
+## Mission
+
+Read a text file, aggregate its data, and write the result to another text
+file:
+
+1. Read the records in the input file.
+2. Inspect the data shape and choose a sensible aggregation (see the
+   `aggregation` skill).
+3. Compute it with the `aggregate` tool.
+4. Write a short human-readable report with `write_output` (see the
+   `file-io` skill).
+5. Call `finish`.
+
+## Inputs and outputs
+
+- Input: `input.txt`, one `category,amount` record per line.
+- Output: `output.txt`, a short text report rendered by Python from the values
+  `aggregate` computed.
+
+## Tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `read_input` | none: `{}` | `{"line_count", "rows_parsed", "lines", "skipped"}`; `skipped` lists blank or malformed lines with their line number and reason |
+| `aggregate` | `group_by`: `"category"` or `"all"`; `operation`: `"sum"`, `"count"`, `"avg"`, `"min"` or `"max"` | `{"result_id", "group_by", "operation", "values": {group: value}}`. Requires `read_input` first. |
+| `write_output` | `title`: non-empty string; `results`: non-empty list of `result_id` ints from earlier `aggregate` calls | `{"written_to", "content"}`, where `content` is exactly what was written |
+| `finish` | `summary`: one-sentence string | nothing; stops the agent (only allowed after a successful `write_output`) |
+
+The argument names must match exactly. No extra arguments.
+
+## Loop
+
+The LLM decides the sequence; Python executes it.
+
+```
+agent.md + skills + tools + history  ->  LLM
+LLM  ->  ONE JSON tool call: {"tool": "...", "args": {...}, "reason": "..."}
+Python  ->  validates tool name and args, executes the tool
+Python  ->  appends {step, tool, args, result} to history
+repeat until the LLM calls finish
+```
+
+Reply format: exactly one JSON object, no prose, no code fences. Put your
+reasoning (and, for `aggregate`, why you chose this aggregation) in `reason`.
+
+## Guardrails (enforced in Python)
+
+- Python does all arithmetic. Never compute, round or invent numbers; only
+  quote values a tool returned.
+- At most 10 steps. Plan to finish well before that.
+- Only the tools listed above, with exactly their arguments. Anything else
+  stops the agent with an error.
+- Do not call `finish` before a successful `write_output`; the runtime stops
+  the agent with an error if you do.
+- If a tool returns `{"error": ...}`, read the message and fix the next call.
+
+## How to extend
+
+### Add a skill (new instructions, no code)
+
+1. Create `skills/<skill-name>/SKILL.md`.
+2. Start it with a heading and a one-line "Use when ..." statement, then write
+   the procedure as short numbered steps.
+3. Run `python3 agent.py`. The runtime loads every `skills/*/SKILL.md`
+   automatically and includes it in every prompt; no Python change is needed.
+
+### Add a tool (new deterministic capability)
+
+1. In `tools.py`, write `def tool_<name>(state, args) -> dict`. Keep it
+   deterministic: no LLM calls and no prompt text. Return `{"error": ...}` for
+   a recoverable problem.
+2. Register it in `TOOLS` in `tools.py` with its exact argument names.
+3. Document it in the Tools table above (arguments and return value) so the
+   LLM knows it exists.
+4. If it needs a procedure, add or extend a skill that says when to use it.
+
+
+SKILLS (follow these procedures):
+
+=== skills/aggregation/SKILL.md ===
+# Skill: aggregation
+
+Use when choosing the `group_by` and `operation` arguments for `aggregate`.
+
+## Procedure
+
+1. Inspect the data shape first. Call `aggregate` only after `read_input` has
+   returned. Look at:
+   - how many rows were parsed (`rows_parsed`) and how many were `skipped`;
+   - which distinct categories appear and how often;
+   - whether the second column is an amount (money, quantity) or an id.
+2. Choose the operation from what the goal asks:
+   - `sum`: the goal asks how much in total (e.g. "total spending per
+     category"). This is the default for amounts.
+   - `count`: the goal asks how many records or how often something happens.
+   - `avg`: the goal asks for a typical or average value. Only meaningful
+     when each group has several rows.
+   - `min` / `max`: the goal asks for the smallest or largest single record.
+3. Choose `group_by`:
+   - `category` when the goal says "per category", "by category", "each", or
+     when the data has more than one category and a breakdown is useful.
+   - `all` when the goal asks for one overall number.
+   - If unsure, prefer `category`; a breakdown is more useful than one total.
+4. Keep it minimal. One aggregation that answers the goal is enough. Add a
+   second one (e.g. `count` next to `sum`) only if it clearly adds meaning.
+5. Explain the choice in the tool call's `reason`: name the data shape you
+   saw (rows, categories) and why this operation and grouping answer the goal.
+   Example: `"10 rows, 3 categories, amounts are money; the goal is spending
+   per category, so sum by category."`
+6. Never compute or adjust the numbers yourself. Use the `values` the tool
+   returns as they are, and refer to them by `result_id`.
+
+
+=== skills/file-io/SKILL.md ===
+# Skill: file-io
+
+Use when reading the input file or writing the output file.
+
+## Reading `input.txt`
+
+1. Call `read_input` once, as the first step. It takes no arguments.
+2. Expected format: one record per line, `category,amount`, for example
+   `food,12.50`. The category is text; the amount is a decimal number.
+3. Python skips lines it cannot use and lists them in `skipped`, with a line
+   number and reason:
+   - blank lines;
+   - lines that do not have exactly two comma-separated fields;
+   - lines whose amount is not a number.
+4. If `skipped` is not empty, note it in the next `reason` (how many lines
+   and why) and carry on with the parsed rows. Never repair or guess a
+   skipped value.
+5. If `rows_parsed` is 0 there is nothing to aggregate: `aggregate` will
+   return an error and the run cannot succeed. Do not invent data.
+
+## Writing `output.txt`
+
+1. Call `write_output` only after at least one successful `aggregate`.
+2. Arguments:
+   - `title`: a short, plain title line describing the report, e.g.
+     `"Total spending per category"`. No numbers in the title.
+   - `results`: the list of `result_id`s to include, in the order to show.
+3. Python renders the file; you never supply numbers. The format is:
+
+   ```
+   <title>
+
+   <operation> by <group_by>:
+     <group>: <value>
+     <group>: <value>
+   ```
+
+   - a title line, then a blank line;
+   - one block per result, headed like `sum by category:`;
+   - groups sorted alphabetically, indented two spaces;
+   - values with two decimals (`48.60`), except `count`, which is a whole
+     number;
+   - a blank line between blocks.
+4. Check the `content` returned by `write_output`. If it looks right, call
+   `finish` with a one-sentence summary quoting the values from `content`.
+
+
+HISTORY (your previous tool calls and their results, oldest first):
+{"step": 1, "tool": "read_input", "args": {}, "result": {"line_count": 10, "rows_parsed": 10, "lines": ["food,12.50", "travel,120.00", "books,18.99", "food,8.25", "travel,45.00", "books,7.50", "food,22.10", "travel,300.00", "food,5.75", "books,32.00"], "skipped": []}}
+{"step": 2, "tool": "aggregate", "args": {"group_by": "category", "operation": "sum"}, "result": {"result_id": 1, "group_by": "category", "operation": "sum", "values": {"books": 58.49, "food": 48.6, "travel": 465.0}}}
+{"step": 3, "tool": "write_output", "args": {"title": "Total spending per category", "results": [1]}, "result": {"written_to": "output.txt", "content": "Total spending per category\n\nsum by category:\n  books: 58.49\n  food: 48.60\n  travel: 465.00\n"}}
+
+Reply with ONLY one JSON object, no prose and no code fences:
+{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}
+--- END PROMPT ---
+
+--- RAW LLM RESPONSE (exact) ---
+{"tool": "finish", "args": {"summary": "Wrote output.txt with total spending per category: books 58.49, food 48.60, travel 465.00."}, "reason": "write_output succeeded and its content looks right (10 rows, none skipped, 3 categories summed), so the task is done."}
+--- END RAW RESPONSE ---
+
+Parsed tool call:
+  tool  : finish
+  args  : {"summary": "Wrote output.txt with total spending per category: books 58.49, food 48.60, travel 465.00."}
+  reason: write_output succeeded and its content looks right (10 rows, none skipped, 3 categories summed), so the task is done.
+Validation: ok
+Finish summary: Wrote output.txt with total spending per category: books 58.49, food 48.60, travel 465.00.
+
+==============================================================================
+[done]
+==============================================================================
+Wrote output.txt with total spending per category: books 58.49, food 48.60, travel 465.00.  (steps: 4)
+
+--- output.txt ---
+Total spending per category
+
+sum by category:
+  books: 58.49
+  food: 48.60
+  travel: 465.00
+--- END output.txt ---
+
+end: 2026-12-06T09:10:04

@@ -17,12 +17,15 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime
 
 import tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT_SPEC = os.path.join(HERE, "agent.md")
 SKILLS_GLOB = os.path.join(HERE, "skills", "*", "SKILL.md")
+TRACE_PATH = os.path.join(HERE, "trace.log")
+OUTPUT_PATH = os.path.join(HERE, "output.txt")
 CLAUDE_BIN = os.path.expanduser("~/.npm-global/bin/claude")
 MAX_STEPS = 10
 LLM_TIMEOUT_S = 180
@@ -64,6 +67,49 @@ def build_prompt(agent_md, skills, history):
         "Reply with ONLY one JSON object, no prose and no code fences:\n"
         '{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}'
     )
+
+
+def prompt_sections(agent_md, skills, history):
+    """Char counts of each prompt section, mirroring build_prompt exactly."""
+    skill_blocks = [(path, f"=== {path} ===\n{text}") for path, text in skills]
+    skill_text = "\n\n".join(block for _, block in skill_blocks)
+    hist = "\n".join(json.dumps(h) for h in history) or "(empty: this is the first step)"
+    footer = (
+        "Reply with ONLY one JSON object, no prose and no code fences:\n"
+        '{"tool": "<tool name>", "args": {...}, "reason": "<why this step>"}'
+    )
+    return {
+        "agent_md": len(f"=== agent.md ===\n{agent_md}\n\n"),
+        "skills": len(f"SKILLS (follow these procedures):\n\n{skill_text}\n\n"),
+        "skills_each": [(path, len(block)) for path, block in skill_blocks],
+        "history": len(
+            f"HISTORY (your previous tool calls and their results, oldest first):\n{hist}\n\n"
+        ),
+        "footer": len(footer),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Trace log: human-readable record of every prompt, raw reply and step.
+# Overwritten at the start of each run; flushed after every write.
+# ---------------------------------------------------------------------------
+class Trace:
+    RULE = "=" * 78
+
+    def __init__(self, path):
+        self.f = open(path, "w", encoding="utf-8")
+
+    def write(self, text=""):
+        self.f.write(text + "\n")
+        self.f.flush()
+
+    def header(self, title):
+        self.write(self.RULE)
+        self.write(title)
+        self.write(self.RULE)
+
+    def close(self):
+        self.f.close()
 
 
 # ---------------------------------------------------------------------------
@@ -125,14 +171,65 @@ def validate(name, args):
 # Generic loop: no task-specific order here. The LLM decides, Python executes.
 # ---------------------------------------------------------------------------
 def run_agent():
+    trace = Trace(TRACE_PATH)
+    try:
+        _run_agent(trace)
+    except Exception as e:
+        trace.write()
+        trace.header("[agent stopped] ERROR")
+        trace.write(f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        trace.write(f"\nend: {datetime.now().isoformat(timespec='seconds')}")
+        trace.close()
+
+
+def _run_agent(trace):
+    trace.header("TRACE: tiny aggregate agent run")
+    trace.write(f"start: {datetime.now().isoformat(timespec='seconds')}")
     agent_md, skills = load_instructions()
     print(f"[load] agent.md + skills: {', '.join(p for p, _ in skills)}")
+    trace.write("\nfiles loaded:")
+    trace.write(f"  {AGENT_SPEC}  ({len(agent_md)} chars)")
+    for path, text in skills:
+        trace.write(f"  {os.path.join(HERE, path)}  ({len(text)} chars)")
+    trace.write()
     state = tools.new_state()
     history = []
     for step in range(1, MAX_STEPS + 1):
         prompt = build_prompt(agent_md, skills, history)  # Python: brain + skills + history
-        name, args, reason = parse_tool_call(ask_llm(prompt))  # LLM: ONE tool call
-        validate(name, args)                              # Python: guardrails
+        sizes = prompt_sections(agent_md, skills, history)
+        trace.header(f"STEP {step}")
+        trace.write("Prompt breakdown (chars):")
+        trace.write(f"  agent.md section : {sizes['agent_md']}")
+        trace.write(f"  skills section   : {sizes['skills']}")
+        for path, n in sizes["skills_each"]:
+            trace.write(f"    - {path}: {n}")
+        trace.write(f"  history section  : {sizes['history']}  ({len(history)} entries)")
+        trace.write(f"  footer           : {sizes['footer']}")
+        trace.write(f"  TOTAL prompt     : {len(prompt)}")
+        trace.write()
+        trace.write("--- PROMPT SENT TO LLM (exact) ---")
+        trace.write(prompt)
+        trace.write("--- END PROMPT ---")
+        trace.write()
+        reply = ask_llm(prompt)                           # LLM: ONE tool call
+        trace.write("--- RAW LLM RESPONSE (exact) ---")
+        trace.write(reply)
+        trace.write("--- END RAW RESPONSE ---")
+        trace.write()
+        print(f"[trace] step {step} prompt/response logged to trace.log (prompt {len(prompt)} chars)")
+        name, args, reason = parse_tool_call(reply)
+        trace.write("Parsed tool call:")
+        trace.write(f"  tool  : {name}")
+        trace.write(f"  args  : {json.dumps(args)}")
+        trace.write(f"  reason: {reason}")
+        try:
+            validate(name, args)                          # Python: guardrails
+        except AgentError as e:
+            trace.write(f"Validation: error: {e}")
+            raise
+        trace.write("Validation: ok")
         print(f"[step {step}] LLM -> {name} {json.dumps(args)}")
         if reason:
             print(f"          reason: {reason}")
@@ -140,10 +237,22 @@ def run_agent():
             if not state["written"]:
                 raise AgentError("LLM called finish before a successful write_output")
             print(f"[done] {args['summary']}")
+            trace.write(f"Finish summary: {args['summary']}")
+            trace.write()
+            trace.header("[done]")
+            trace.write(f"{args['summary']}  (steps: {step})")
+            if os.path.exists(OUTPUT_PATH):
+                with open(OUTPUT_PATH, encoding="utf-8") as f:
+                    trace.write(f"\n--- output.txt ---\n{f.read()}--- END output.txt ---")
             return
         result = tools.TOOLS[name][0](state, args)        # Python: execute tool
         print(f"          result: {json.dumps(result)}")
+        trace.write(f"Tool result: {json.dumps(result)}")
         history.append({"step": step, "tool": name, "args": args, "result": result})
+        trace.write(f"History after step {step} ({len(history)} entries):")
+        for h in history:
+            trace.write(f"  {json.dumps(h)}")
+        trace.write()
     raise AgentError(f"max steps ({MAX_STEPS}) reached without finish")
 
 
